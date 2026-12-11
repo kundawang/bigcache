@@ -79,7 +79,7 @@ func (it *EntryInfoIterator) SetNext() bool {
 	}
 
 	for i := it.currentShard + 1; i < it.cache.config.Shards; i++ {
-		it.elements, it.elementsCount = it.cache.shards[i].copyHashedKeys()
+		it.elements, it.elementsCount = it.cache.copyHashedKeys(i)
 
 		// Non empty shard - stick with it
 		if it.elementsCount > 0 {
@@ -102,7 +102,7 @@ func (it *EntryInfoIterator) SetNext() bool {
 
 func (it *EntryInfoIterator) setCurrentEntry() bool {
 	var entryNotFound = false
-	entry, err := it.cache.shards[it.currentShard].getEntry(it.elements[it.currentIndex])
+	entry, err := it.cache.getIteratorEntry(it.currentShard, it.elements[it.currentIndex])
 
 	if err == ErrEntryNotFound {
 		it.currentEntryInfo = emptyEntryInfo
@@ -125,7 +125,7 @@ func (it *EntryInfoIterator) setCurrentEntry() bool {
 }
 
 func newIterator(cache *BigCache) *EntryInfoIterator {
-	elements, count := cache.shards[0].copyHashedKeys()
+	elements, count := cache.copyHashedKeys(0)
 
 	return &EntryInfoIterator{
 		cache:         cache,

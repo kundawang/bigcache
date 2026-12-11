@@ -23,6 +23,21 @@ type BigCache struct {
 	shardMask  uint64
 	close      chan struct{}
 	closeOnce  sync.Once
+
+	// evictGate serializes the atomic generation switch of a prefix eviction
+	// against the observation paths (Get/GetWithInfo/Len/Iterator). The
+	// committer takes the write lock for the short commit; readers take the
+	// read lock. When no prefix eviction is committing the lock is uncontended.
+	evictGate sync.RWMutex
+
+	// prefixMu protects prefixJobs.
+	prefixMu   sync.Mutex
+	prefixJobs map[string]*PrefixEvictionJob
+	prefixSeq  uint64
+
+	// prefixCallbacks reports whether any OnRemove* callback is configured.
+	// When false the callback-delivery phase of a prefix eviction is skipped.
+	prefixCallbacks bool
 }
 
 // Response will contain metadata about the entry for which GetWithInfo(key) was called
@@ -82,13 +97,15 @@ func newBigCache(ctx context.Context, config Config, clock clock) (*BigCache, er
 	}
 
 	cache := &BigCache{
-		shards:     make([]*cacheShard, config.Shards),
-		lifeWindow: lifeWindowSeconds,
-		clock:      clock,
-		hash:       config.Hasher,
-		config:     config,
-		shardMask:  uint64(config.Shards - 1),
-		close:      make(chan struct{}),
+		shards:          make([]*cacheShard, config.Shards),
+		lifeWindow:      lifeWindowSeconds,
+		clock:           clock,
+		hash:            config.Hasher,
+		config:          config,
+		shardMask:       uint64(config.Shards - 1),
+		close:           make(chan struct{}),
+		prefixJobs:      make(map[string]*PrefixEvictionJob),
+		prefixCallbacks: config.OnRemove != nil || config.OnRemoveWithMetadata != nil || config.OnRemoveWithReason != nil,
 	}
 
 	var onRemove func(wrappedEntry []byte, reason RemoveReason)
@@ -144,6 +161,10 @@ func (c *BigCache) Get(key string) ([]byte, error) {
 	if len(key) > maxKeyLength {
 		return nil, ErrEntryNotFound
 	}
+	// Hold the prefix-eviction gate across the lookup so that a prefix
+	// eviction's atomic generation switch is observed as all-old or all-new.
+	c.evictGate.RLock()
+	defer c.evictGate.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.get(key, hashedKey)
@@ -156,6 +177,8 @@ func (c *BigCache) GetWithInfo(key string) ([]byte, Response, error) {
 	if len(key) > maxKeyLength {
 		return nil, Response{}, ErrEntryNotFound
 	}
+	c.evictGate.RLock()
+	defer c.evictGate.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.getWithInfo(key, hashedKey)
@@ -211,6 +234,10 @@ func (c *BigCache) ResetStats() error {
 
 // Len computes the number of entries in the cache.
 func (c *BigCache) Len() int {
+	// The gate makes Len observe either the generation before a prefix
+	// eviction's commit or the generation after it, never a partial shard set.
+	c.evictGate.RLock()
+	defer c.evictGate.RUnlock()
 	var len int
 	for _, shard := range c.shards {
 		len += shard.len()

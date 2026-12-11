@@ -77,3 +77,60 @@ func Example_custom() {
 	fmt.Println(string(entry))
 	// Output: value
 }
+
+func ExampleBigCache_DeletePrefix() {
+	cache, _ := bigcache.New(context.Background(), bigcache.Config{
+		Shards:             4,
+		LifeWindow:         time.Hour,
+		CleanWindow:        0,
+		MaxEntriesInWindow: 100,
+		MaxEntrySize:       64,
+		Verbose:            false,
+	})
+
+	_ = cache.Set("user:1:name", []byte("ada"))
+	_ = cache.Set("user:2:name", []byte("grace"))
+	_ = cache.Set("system:mode", []byte("on"))
+
+	if err := cache.DeletePrefix(context.Background(), "user:"); err != nil {
+		log.Fatal(err)
+	}
+
+	_, err := cache.Get("user:1:name")
+	fmt.Println(err == bigcache.ErrEntryNotFound)
+	value, _ := cache.Get("system:mode")
+	fmt.Println(string(value))
+	fmt.Println(cache.Len())
+	// Output:
+	// true
+	// on
+	// 1
+}
+
+func ExamplePrefixEvictionJob() {
+	cache, _ := bigcache.New(context.Background(), bigcache.Config{
+		Shards:             4,
+		LifeWindow:         time.Hour,
+		CleanWindow:        0,
+		MaxEntriesInWindow: 100,
+		MaxEntrySize:       64,
+		Verbose:            false,
+	})
+
+	_ = cache.Set("p:a", []byte("first"))
+	_ = cache.Set("p:b", []byte("second"))
+	_ = cache.Set("keep", []byte("still-here"))
+
+	job := cache.NewPrefixEvictor("p:")
+	if err := job.Run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	watermark := job.Watermark()
+	fmt.Println(watermark.Phase, watermark.Matched, job.Result().Removed)
+	_, err := cache.Get("p:a")
+	fmt.Println(err == bigcache.ErrEntryNotFound)
+	// Output:
+	// completed 2 2
+	// true
+}

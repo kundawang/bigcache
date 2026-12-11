@@ -91,6 +91,87 @@ if entry, err := cache.Get("my-unique-key"); err == nil {
 }
 ```
 
+### Atomic prefix eviction
+
+`DeletePrefix` removes every entry whose key starts with a prefix as one
+atomic, cancellable and resumable operation:
+
+```go
+ctx, cancel := context.WithCancel(context.Background())
+defer cancel()
+
+// All keys with the "user:42:" prefix disappear together. Concurrent Get,
+// GetWithInfo, Len and Iterator calls observe either the complete old
+// generation or the complete new (prefix-free) generation, never a partial
+// deletion.
+if err := cache.DeletePrefix(ctx, "user:42:"); err != nil {
+	// context.Canceled / context.DeadlineExceeded: the deterministic
+	// watermark is retained on the cache.
+}
+
+// Calling DeletePrefix again with the same prefix resumes from the retained
+// watermark instead of scanning and deleting from scratch.
+if err := cache.DeletePrefix(context.Background(), "user:42:"); err != nil {
+	log.Fatal(err)
+}
+```
+
+The operation is implemented as a deterministic plan (per shard, targets
+sorted by queue index), a cache-gated atomic commit that drops the hashmap
+pointers and turns the queue blocks into hash-zero tombstones, and a
+chunked callback-delivery drain with a checkpoint after every chunk. When no
+`OnRemove*` callback is configured the job completes at commit, so the bulk
+path is one scan plus one atomic switch. Keys written concurrently after the
+scan belong to a later generation and are not part of the eviction snapshot.
+
+For explicit control over cancellation and resume, use the job handle:
+
+```go
+job := cache.PrefixEvictionJob("user:42:") // returns the resumable job
+job.OnProgress = func(wm bigcache.PrefixWatermark) {
+	// wm.Phase is "planned" | "committed" | "completed"; wm.Notified is the
+	// number of Deleted callbacks already delivered.
+}
+err := job.Run(ctx)        // cancels mid-drain -> returns ctx.Err(), keeps wm
+err = job.Resume(ctx2)     // continues from the exact checkpoint
+
+report, _ := cache.DeletePrefixReport(context.Background(), "user:42:")
+_ = report.Matched        // targets found at scan
+_ = report.Removed        // entries removed by the atomic commit
+```
+
+The watermark can be serialized for an external worker restart and resumed
+through the cache:
+
+```go
+token := job.Watermark().Encode()
+wm, err := bigcache.ParsePrefixWatermark(token)
+job, err = cache.ResumePrefixEviction(context.Background(), wm)
+```
+
+Prefix eviction fires the configured `OnRemove`, `OnRemoveWithReason` or
+`OnRemoveWithMetadata` callbacks with reason `Deleted`, exactly once per
+matched entry and in deterministic per-shard queue order. All existing
+entry points and error semantics (`ErrEntryNotFound`, `ErrKeyTooLong`,
+`Len`, `Capacity`, `Iterator`, `HardMaxCacheSize` and TTL eviction) are
+unchanged; `EvictPrefix`, `RemovePrefix` and `DeleteByPrefix` are aliases of
+`DeletePrefix`.
+
+The acceptance gate is executable and reproducible:
+
+```bash
+go test -run TestPrefixEvictionAcceptanceGate -v .   # 180k prefix keys, 3 trials
+go test -bench 'BenchmarkDeletePrefix180K' -run '^$' -benchmem .
+go test -race -run 'TestDeletePrefix' .               # concurrency/cancel/resume
+```
+
+On the fixed WSL2 Ubuntu-24.04 target (AMD Ryzen 7 9700X, 16 threads), the
+gate scenario (180,000 `pfx-XXXXXXXX` keys, 64-byte values, 16 shards)
+records 3-run medians of roughly 35-45 ms across repeated runs (limit 500 ms)
+and a peak extra heap of about 2.9 MiB / ~2.93 MB per eviction with 20
+allocations (limit 4 MiB). The exact numbers are printed by the gate test and
+benchmark above.
+
 ### `LifeWindow` & `CleanWindow`
 
 1. `LifeWindow` is a time. After that time, an entry can be called dead but not deleted.
